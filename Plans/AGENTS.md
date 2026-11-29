@@ -25,3 +25,4 @@ Specifically:
 11. **Consistent API contracts**: Preserve existing `{ data }` and `{ error: { code, message } }` response shapes consumed by `client/` and tests; never return a body with HTTP `204`.
 12. **Minimal architectural complexity**: Prefer explicit, readable sequential code over generic factories, clever wrappers, or unnecessary abstractions.
 13. **Regression testing & verification**: Add unit/integration tests for auth, RBAC, tenant isolation, validation, caching/invalidation/fallback, and audit persistence. Verify with `npm run ci` (`format:check`, `lint`, `typecheck`, `test`, `build`).
+14. **Git & Push Discipline**: Never run `git push` automatically; only manual pushes by the user are allowed. Work from `Dev/Siddhartha` (or another non-`main` feature branch), resolve any conflicts against `main`, and merge into `main` via Pull Request after review and CI checks pass.
