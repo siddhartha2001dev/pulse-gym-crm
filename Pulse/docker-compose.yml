@@ -1,0 +1,83 @@
+services:
+  redis:
+    image: redis:7-alpine
+    command:
+      [
+        "redis-server",
+        "--appendonly",
+        "yes",
+        "--maxmemory",
+        "128mb",
+        "--maxmemory-policy",
+        "allkeys-lru",
+      ]
+    ports:
+      - "6379:6379"
+    volumes:
+      - pulse-redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  server:
+    build:
+      context: .
+      dockerfile: docker/server.Dockerfile
+      target: development
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: development
+      PORT: 4000
+      CHOKIDAR_USEPOLLING: "true"
+      REDIS_URL: redis://redis:6379
+      CACHE_ENABLED: "true"
+    depends_on:
+      redis:
+        condition: service_healthy
+    ports:
+      - "4000:4000"
+    volumes:
+      - .:/app
+      - workspira-node-modules:/app/node_modules
+    command:
+      [
+        "sh",
+        "-c",
+        "(cmp -s /app/package-lock.json /app/node_modules/.package-lock.sync || (npm ci && cp /app/package-lock.json /app/node_modules/.package-lock.sync)) && npm run db:generate && npm run db:migrate:deploy --workspace server && npm run dev --workspace server",
+      ]
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:4000/api/v1/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  client:
+    build:
+      context: .
+      dockerfile: docker/client.Dockerfile
+      target: development
+    environment:
+      VITE_API_BASE_URL: http://localhost:4000
+      CHOKIDAR_USEPOLLING: "true"
+    depends_on:
+      server:
+        condition: service_healthy
+    ports:
+      - "5173:5173"
+    volumes:
+      - .:/app
+      - workspira-node-modules:/app/node_modules
+    command: ["npm", "run", "dev", "--workspace", "client", "--", "--host", "0.0.0.0"]
+
+volumes:
+  workspira-node-modules:
+  pulse-redis-data:

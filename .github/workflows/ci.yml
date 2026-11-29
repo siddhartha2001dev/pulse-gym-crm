@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: Pulse
+
+jobs:
+  quality:
+    name: Quality checks
+    runs-on: ubuntu-latest
+
+    env:
+      DATABASE_URL: postgresql://workspira:workspira@localhost:5432/workspira_test
+      DIRECT_DATABASE_URL: postgresql://workspira:workspira@localhost:5432/workspira_test
+      TEST_DATABASE_URL: postgresql://workspira:workspira@localhost:5432/workspira_test
+      REDIS_URL: redis://localhost:6379
+      CACHE_ENABLED: "false"
+      AUTH_SECRET: ci-test-auth-secret-minimum-32-chars-long
+
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: workspira_test
+          POSTGRES_USER: workspira
+          POSTGRES_PASSWORD: workspira
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U workspira -d workspira_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: Pulse/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma Client
+        run: npm run db:generate
+
+      - name: Validate Prisma schema
+        run: npx prisma validate --schema server/prisma/schema.prisma
+
+      - name: Apply test migrations
+        run: npm run db:migrate:deploy --workspace server
+
+      - name: Seed test database
+        run: npm run db:seed --workspace server
+
+      - name: Validate Docker Compose config
+        run: docker compose config -q
+
+      - name: Run format, lint, typecheck, tests, and builds
+        run: npm run ci

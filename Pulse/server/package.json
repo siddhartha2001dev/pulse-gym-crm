@@ -1,0 +1,37 @@
+{
+  "name": "@workspira/server",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "db:generate": "prisma generate --config prisma.config.ts",
+    "db:migrate": "prisma migrate dev --config prisma.config.ts",
+    "db:migrate:deploy": "prisma migrate deploy --config prisma.config.ts",
+    "db:seed": "prisma db seed --config prisma.config.ts",
+    "db:bootstrap:platform-admin": "tsx prisma/bootstrap-platform-admin.ts",
+    "db:studio": "prisma studio --config prisma.config.ts",
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx watch src/server.ts",
+    "start": "node dist/server.js",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@prisma/adapter-pg": "^7.0.0",
+    "@prisma/client": "^7.0.0",
+    "@workspira/shared": "0.1.0",
+    "bcryptjs": "^3.0.3",
+    "dotenv": "^17.2.3",
+    "express": "^5.1.0",
+    "nodemailer": "^10.6.1",
+    "pg": "^8.16.3",
+    "redis": "^6.4.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.5",
+    "@types/nodemailer": "^8.0.2",
+    "@types/pg": "^8.15.5",
+    "prisma": "^7.0.0",
+    "tsx": "^4.20.6"
+  }
+}

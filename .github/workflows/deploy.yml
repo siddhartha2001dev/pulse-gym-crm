@@ -1,0 +1,53 @@
+name: Deployment readiness
+
+# This workflow builds the release artifacts on main. Hosting credentials and
+# provider-specific deployment jobs are intentionally deferred until Phase 8.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    working-directory: Pulse
+
+jobs:
+  release-build:
+    name: Build release artifacts
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: Pulse/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build client and server
+        run: npm run build
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pulse-release-${{ github.sha }}
+          path: |
+            Pulse/client/dist
+            Pulse/server/dist
+          if-no-files-found: error
+          retention-days: 7

@@ -1,0 +1,411 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum UserRole {
+  OWNER
+  MEMBER
+  GYM_ADMIN
+  TRAINER
+}
+
+enum PlatformRole {
+  PLATFORM_ADMIN
+}
+
+enum MembershipStatus {
+  ACTIVE
+  DEACTIVATED
+}
+
+enum GymMemberStatus {
+  ACTIVE
+  INACTIVE
+}
+
+enum TrainerProfileStatus {
+  INVITED
+  ACTIVE
+  DEACTIVATED
+}
+
+enum InvitationStatus {
+  PENDING
+  ACCEPTED
+  REVOKED
+}
+
+enum OrganizationStatus {
+  PROVISIONING
+  ACTIVE
+  SUSPENDED
+  ARCHIVED
+}
+
+enum LeadStatus {
+  NEW
+  IN_PROGRESS
+  WON
+  LOST
+}
+
+enum ProjectStatus {
+  PLANNED
+  ACTIVE
+  COMPLETED
+}
+
+enum TaskStatus {
+  TODO
+  IN_PROGRESS
+  DONE
+}
+
+enum TaskPriority {
+  LOW
+  MEDIUM
+  HIGH
+}
+
+enum AuditScope {
+  PLATFORM
+  TENANT
+}
+
+enum AuditOutcome {
+  SUCCESS
+  FAILURE
+  DENIED
+}
+
+enum AuditSeverity {
+  INFO
+  WARNING
+  CRITICAL
+}
+
+model Organization {
+  id              String                      @id @default(uuid()) @db.Uuid
+  name            String                      @db.VarChar(160)
+  slug            String?                     @unique @db.VarChar(120)
+  status          OrganizationStatus          @default(ACTIVE)
+  archivedAt      DateTime?
+  createdAt       DateTime                    @default(now())
+  updatedAt       DateTime                    @updatedAt
+  memberships     Membership[]
+  invitations     WorkspaceInvitation[]
+  gymInvitations  GymProvisioningInvitation[]
+  gymMembers      GymMember[]
+  trainerProfiles TrainerProfile[]
+  leads           Lead[]
+  clients         Client[]
+  projects        Project[]
+  tasks           Task[]
+  activities      Activity[]
+  auditLogs       AuditLog[]
+
+  @@index([createdAt])
+}
+
+model User {
+  id                 String                      @id @default(uuid()) @db.Uuid
+  email              String                      @unique @db.VarChar(320)
+  passwordHash       String                      @db.VarChar(255)
+  firstName          String                      @db.VarChar(80)
+  lastName           String                      @db.VarChar(80)
+  emailVerifiedAt    DateTime?
+  isActive           Boolean                     @default(true)
+  createdAt          DateTime                    @default(now())
+  updatedAt          DateTime                    @updatedAt
+  memberships        Membership[]
+  platformGrants     PlatformRoleGrant[]
+  refreshSessions    RefreshSession[]
+  activities         Activity[]                  @relation("ActivityActor")
+  auditLogs          AuditLog[]                  @relation("AuditLogActor")
+  sentGymInvitations GymProvisioningInvitation[] @relation("GymInvitationSender")
+  gymMembers         GymMember[]
+
+  @@index([isActive])
+}
+
+model GymProvisioningInvitation {
+  id              String           @id @default(uuid()) @db.Uuid
+  organizationId  String           @db.Uuid
+  invitedByUserId String           @db.Uuid
+  email           String           @db.VarChar(320)
+  firstName       String           @db.VarChar(80)
+  lastName        String           @db.VarChar(80)
+  role            UserRole         @default(GYM_ADMIN)
+  tokenHash       String           @unique @db.VarChar(128)
+  status          InvitationStatus @default(PENDING)
+  expiresAt       DateTime
+  acceptedAt      DateTime?
+  revokedAt       DateTime?
+  createdAt       DateTime         @default(now())
+  organization    Organization     @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  invitedBy       User             @relation("GymInvitationSender", fields: [invitedByUserId], references: [id], onDelete: Restrict)
+
+  @@index([organizationId, status])
+  @@index([organizationId, createdAt])
+  @@index([email, status])
+}
+
+model PlatformRoleGrant {
+  id        String       @id @default(uuid()) @db.Uuid
+  userId    String       @db.Uuid
+  role      PlatformRole
+  createdAt DateTime     @default(now())
+  updatedAt DateTime     @updatedAt
+  user      User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, role])
+  @@index([role])
+}
+
+model Membership {
+  id             String                @id @default(uuid()) @db.Uuid
+  organizationId String                @db.Uuid
+  userId         String                @db.Uuid
+  role           UserRole              @default(MEMBER)
+  status         MembershipStatus      @default(ACTIVE)
+  createdAt      DateTime              @default(now())
+  updatedAt      DateTime              @updatedAt
+  organization   Organization          @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  user           User                  @relation(fields: [userId], references: [id], onDelete: Restrict)
+  invitations    WorkspaceInvitation[]
+  assignedLeads  Lead[]                @relation("LeadAssignee")
+  ownedProjects  Project[]             @relation("ProjectOwner")
+  assignedTasks  Task[]                @relation("TaskAssignee")
+  trainerProfile TrainerProfile?
+
+  @@unique([organizationId, userId, role])
+  @@unique([organizationId, id])
+  @@index([organizationId, status])
+  @@index([organizationId, role])
+}
+
+model WorkspaceInvitation {
+  id             String           @id @default(uuid()) @db.Uuid
+  organizationId String           @db.Uuid
+  invitedById    String           @db.Uuid
+  email          String           @db.VarChar(320)
+  firstName      String?          @db.VarChar(80)
+  lastName       String?          @db.VarChar(80)
+  memberId       String?          @db.Uuid
+  specialties    String?
+  bio            String?
+  role           UserRole         @default(MEMBER)
+  tokenHash      String           @unique @db.VarChar(128)
+  status         InvitationStatus @default(PENDING)
+  expiresAt      DateTime
+  acceptedAt     DateTime?
+  revokedAt      DateTime?
+  createdAt      DateTime         @default(now())
+  organization   Organization     @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  invitedBy      Membership       @relation(fields: [organizationId, invitedById], references: [organizationId, id], onDelete: Restrict)
+  member         GymMember?       @relation(fields: [memberId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, expiresAt])
+  @@index([organizationId, status])
+  @@index([organizationId, role, status])
+  @@index([organizationId, role, status, expiresAt])
+  @@index([memberId, createdAt])
+}
+
+model GymMember {
+  id             String                @id @default(uuid()) @db.Uuid
+  organizationId String                @db.Uuid
+  userId         String?               @db.Uuid
+  memberCode     String                @db.VarChar(32)
+  firstName      String                @db.VarChar(80)
+  lastName       String                @db.VarChar(80)
+  email          String?               @db.VarChar(320)
+  phone          String?               @db.VarChar(40)
+  joinedOn       DateTime              @db.Date
+  status         GymMemberStatus       @default(ACTIVE)
+  notes          String?
+  createdAt      DateTime              @default(now())
+  updatedAt      DateTime              @updatedAt
+  organization   Organization          @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  user           User?                 @relation(fields: [userId], references: [id], onDelete: SetNull)
+  invitations    WorkspaceInvitation[]
+
+  @@unique([organizationId, id])
+  @@unique([organizationId, memberCode])
+  @@index([organizationId, status])
+  @@index([organizationId, lastName, firstName])
+  @@index([organizationId, status, lastName, firstName])
+}
+
+model TrainerProfile {
+  id             String               @id @default(uuid()) @db.Uuid
+  organizationId String               @db.Uuid
+  membershipId   String               @db.Uuid
+  specialties    String?
+  bio            String?
+  status         TrainerProfileStatus @default(INVITED)
+  createdAt      DateTime             @default(now())
+  updatedAt      DateTime             @updatedAt
+  organization   Organization         @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  membership     Membership           @relation(fields: [organizationId, membershipId], references: [organizationId, id], onDelete: Restrict)
+
+  @@unique([organizationId, id])
+  @@unique([organizationId, membershipId])
+  @@index([organizationId, status])
+}
+
+model RefreshSession {
+  id           String    @id @default(uuid()) @db.Uuid
+  userId       String    @db.Uuid
+  tokenHash    String    @unique @db.VarChar(128)
+  expiresAt    DateTime
+  revokedAt    DateTime?
+  replacedById String?   @db.Uuid
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, expiresAt])
+}
+
+model Lead {
+  id                String       @id @default(uuid()) @db.Uuid
+  organizationId    String       @db.Uuid
+  name              String       @db.VarChar(160)
+  email             String?      @db.VarChar(320)
+  phone             String?      @db.VarChar(40)
+  company           String?      @db.VarChar(160)
+  status            LeadStatus   @default(NEW)
+  assignedToId      String?      @db.Uuid
+  followUpNotes     String?
+  nextFollowUpAt    DateTime?
+  convertedClientId String?      @db.Uuid
+  convertedAt       DateTime?
+  createdAt         DateTime     @default(now())
+  updatedAt         DateTime     @updatedAt
+  organization      Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  assignedTo        Membership?  @relation("LeadAssignee", fields: [organizationId, assignedToId], references: [organizationId, id], onDelete: Restrict)
+  convertedClient   Client?      @relation("LeadConversion", fields: [organizationId, convertedClientId], references: [organizationId, id], onDelete: Restrict)
+
+  @@unique([organizationId, id])
+  @@unique([organizationId, convertedClientId])
+  @@index([organizationId, status])
+  @@index([organizationId, assignedToId])
+  @@index([organizationId, nextFollowUpAt])
+}
+
+model Client {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @db.Uuid
+  name           String       @db.VarChar(160)
+  email          String?      @db.VarChar(320)
+  phone          String?      @db.VarChar(40)
+  company        String?      @db.VarChar(160)
+  notes          String?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  sourceLead     Lead?        @relation("LeadConversion")
+  projects       Project[]
+
+  @@unique([organizationId, id])
+  @@index([organizationId, name])
+}
+
+model Project {
+  id             String        @id @default(uuid()) @db.Uuid
+  organizationId String        @db.Uuid
+  clientId       String        @db.Uuid
+  ownerId        String?       @db.Uuid
+  name           String        @db.VarChar(160)
+  description    String?
+  status         ProjectStatus @default(PLANNED)
+  startDate      DateTime?     @db.Date
+  dueDate        DateTime?     @db.Date
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  client         Client        @relation(fields: [organizationId, clientId], references: [organizationId, id], onDelete: Restrict)
+  owner          Membership?   @relation("ProjectOwner", fields: [organizationId, ownerId], references: [organizationId, id], onDelete: Restrict)
+  tasks          Task[]
+
+  @@unique([organizationId, id])
+  @@index([organizationId, status])
+  @@index([organizationId, clientId])
+  @@index([organizationId, ownerId])
+}
+
+model Task {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @db.Uuid
+  projectId      String?      @db.Uuid
+  assigneeId     String       @db.Uuid
+  title          String       @db.VarChar(200)
+  description    String?
+  status         TaskStatus   @default(TODO)
+  priority       TaskPriority @default(MEDIUM)
+  dueDate        DateTime?    @db.Date
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  project        Project?     @relation(fields: [organizationId, projectId], references: [organizationId, id], onDelete: Restrict)
+  assignee       Membership   @relation("TaskAssignee", fields: [organizationId, assigneeId], references: [organizationId, id], onDelete: Restrict)
+
+  @@unique([organizationId, id])
+  @@index([organizationId, status])
+  @@index([organizationId, assigneeId, status])
+  @@index([organizationId, dueDate])
+}
+
+model Activity {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @db.Uuid
+  actorId        String?      @db.Uuid
+  action         String       @db.VarChar(80)
+  entityType     String       @db.VarChar(80)
+  entityId       String?      @db.Uuid
+  metadata       Json?
+  createdAt      DateTime     @default(now())
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  actor          User?        @relation("ActivityActor", fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, createdAt])
+  @@index([organizationId, entityType, createdAt])
+}
+
+model AuditLog {
+  id               String        @id @default(uuid()) @db.Uuid
+  scope            AuditScope
+  organizationId   String?       @db.Uuid
+  actorUserId      String?       @db.Uuid
+  actorRole        String?       @db.VarChar(40)
+  actorDisplayName String?       @db.VarChar(160)
+  action           String        @db.VarChar(80)
+  resourceType     String        @db.VarChar(80)
+  resourceId       String?       @db.VarChar(120)
+  resourceLabel    String?       @db.VarChar(200)
+  description      String?       @db.VarChar(500)
+  previousValue    Json?
+  newValue         Json?
+  metadata         Json?
+  outcome          AuditOutcome  @default(SUCCESS)
+  severity         AuditSeverity @default(INFO)
+  requestId        String?       @db.VarChar(80)
+  ipAddress        String?       @db.VarChar(64)
+  userAgent        String?       @db.VarChar(255)
+  createdAt        DateTime      @default(now())
+
+  organization     Organization? @relation(fields: [organizationId], references: [id], onDelete: SetNull)
+  actor            User?         @relation("AuditLogActor", fields: [actorUserId], references: [id], onDelete: SetNull)
+
+  @@index([scope, createdAt])
+  @@index([organizationId, createdAt])
+  @@index([actorUserId, createdAt])
+  @@index([action, createdAt])
+  @@index([resourceType, resourceId, createdAt])
+}
