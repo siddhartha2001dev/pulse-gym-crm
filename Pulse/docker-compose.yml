@@ -27,7 +27,8 @@ services:
       dockerfile: docker/server.Dockerfile
       target: development
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       NODE_ENV: development
       PORT: 4000
