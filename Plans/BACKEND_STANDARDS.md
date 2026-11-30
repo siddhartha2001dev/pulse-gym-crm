@@ -32,7 +32,7 @@ Cross-cutting infrastructure lives under:
 - `server/src/middlewares/errorHandler.ts` — `notFoundHandler` and centralized `errorHandler`.
 - `server/src/utils/validation.ts` — Shared low-level input normalization and format checks.
 
-Do not create empty placeholder files; add `policy.ts` or helper files only when responsibilities justify them.
+Do not create empty placeholder files; add `policy.ts` or helper files only when responsibilities justify them, and omit `repository.ts` when a portal orchestration module (such as `MasterAdmin_module`) delegates persistence to owning domain modules. See [`MODULE_ARCHITECTURE.md`](./MODULE_ARCHITECTURE.md) for portal-vs-domain boundaries and acyclic dependency rules.
 
 ## 2. Route Layer Standard
 
@@ -159,12 +159,14 @@ Existing endpoints preserve the established `{ data: ... }` and `{ error: { code
 
 ## 9. Service-Layer Caching & Query Efficiency
 
-Follow [`docs/CACHING_STRATEGY.md`](./CACHING_STRATEGY.md) whenever adding cached read paths or database queries:
+Follow [`CACHING_STRATEGY.md`](./CACHING_STRATEGY.md) whenever adding cached read paths or database queries:
 
 - Implement Redis cache-aside reads (`cacheService.getOrLoadVersioned`) strictly inside `service.ts`, never in `controller.ts` or middleware.
-- Use shared `node-redis` process connectivity (`server/src/infrastructure/redis/`) with disabled offline queueing and graceful fallback to PostgreSQL when Redis is unavailable.
+- Use shared `node-redis` process connectivity (`server/src/infrastructure/redis/`) with `disableOfflineQueue: true`, circuit-breaking, and graceful fallback to PostgreSQL when Redis is unavailable.
+- Use `v2` non-reusable UUID namespace generations (`NamespaceGenerationManager`) initialized atomically via `SET NX EX` and rotated post-commit; never rely on implicit numeric defaults or `INCR` on missing keys, and never use `KEYS`, `FLUSHALL`, or `FLUSHDB` in request paths.
+- Always include tenant ID, canonical query hash, and effective authorization `scope` in cache keys.
 - Never cache passwords, tokens, active sessions, RBAC/authorization decisions, payments, attendance, medical records, or audit logs.
-- Always bump versioned namespaces via Redis `INCR` **after** Prisma `$transaction(...)` commits; never use `KEYS`, `FLUSHALL`, or `FLUSHDB` in request paths.
+- Every future module introducing caching must register its invalidation dependencies in `CACHE_INVALIDATION_MATRIX` (`cache.invalidation.ts`), invoke invalidation strictly **after** Prisma `$transaction(...)` commits, and verify with real-Redis tests.
 - Use explicit Prisma `select` projections and supporting indexes for list endpoints to avoid over-fetching.
 
 ## 10. Verification & Regression Testing

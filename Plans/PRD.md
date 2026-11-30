@@ -2,9 +2,9 @@
 
 The authoritative product requirements and system design specifications live in:
 
-- [`../../Plans/PULSE_GYM_CRM_PRD.md`](../../Plans/PULSE_GYM_CRM_PRD.md)
-- [`../../Plans/design.md`](../../Plans/design.md)
-- [`../../Plans/readme.md`](../../Plans/readme.md)
+- [`./PULSE_GYM_CRM_PRD.md`](./PULSE_GYM_CRM_PRD.md)
+- [`./design.md`](./design.md)
+- [`./readme.md`](./readme.md)
 
 ## Product Identity & Portals
 

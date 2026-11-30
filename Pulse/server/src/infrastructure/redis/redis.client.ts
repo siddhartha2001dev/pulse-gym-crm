@@ -8,7 +8,7 @@ function createConfiguredClient(config: RedisConfig, sanitizedUrl: string | unde
     socket: {
       connectTimeout: config.connectTimeoutMs,
       reconnectStrategy(retries) {
-        if (retries >= config.maxRetries) {
+        if (config.environment === "test" && retries >= config.maxRetries) {
           logCacheEvent("warn", "REDIS_RECONNECT_EXHAUSTED", {
             retries,
             maxRetries: config.maxRetries,
@@ -16,19 +16,21 @@ function createConfiguredClient(config: RedisConfig, sanitizedUrl: string | unde
           });
           return false;
         }
-        return Math.min(150 * 2 ** retries, 2000);
+        return Math.min(150 * 2 ** Math.min(retries, 6), 15_000);
       },
     },
   });
 }
 
 type AppRedisClient = ReturnType<typeof createConfiguredClient>;
+type ReadyListener = () => void;
 
 let sharedClient: AppRedisClient | null = null;
 let sharedConfig: RedisConfig = loadRedisConfig();
 let connectPromise: Promise<AppRedisClient | null> | null = null;
 let lastLoggedErrorKey = "";
 let lastErrorLoggedAt = 0;
+const readyListeners = new Set<ReadyListener>();
 
 function logCacheEvent(
   level: "info" | "warn" | "error",
@@ -61,6 +63,13 @@ function logRateLimitedError(message: string): void {
   logCacheEvent("warn", "REDIS_CLIENT_ERROR", { message });
 }
 
+export function registerRedisReadyListener(listener: ReadyListener): () => void {
+  readyListeners.add(listener);
+  return () => {
+    readyListeners.delete(listener);
+  };
+}
+
 export function getRedisConfigSnapshot(): RedisConfig {
   sharedConfig = loadRedisConfig();
   return sharedConfig;
@@ -90,6 +99,13 @@ export async function initializeRedisClient(): Promise<AppRedisClient | null> {
 
   client.on("ready", () => {
     logCacheEvent("info", "REDIS_READY", { url: sanitizedUrl });
+    for (const listener of readyListeners) {
+      try {
+        listener();
+      } catch {
+        // Keep Redis ready handler resilient.
+      }
+    }
   });
 
   client.on("end", () => {

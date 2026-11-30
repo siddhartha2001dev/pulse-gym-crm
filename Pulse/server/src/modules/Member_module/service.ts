@@ -153,10 +153,11 @@ async function inviteMember(
 export async function listGymMembers(
   database: PrismaClient,
   organizationId: string,
+  scope = "DEFAULT",
 ): Promise<MemberSummary[]> {
   return cacheService.getOrLoadVersioned({
     namespaceKey: tenantMembersNamespaceKey(organizationId),
-    buildKey: (version) => tenantMembersListKey(organizationId, version),
+    buildKey: (generation) => tenantMembersListKey(organizationId, generation, {}, scope),
     ttlSeconds: CACHE_TTLS.TENANT_MEMBERS_LIST,
     dateFields: MEMBER_LIST_DATE_FIELDS,
     validate: isMemberSummaryList,
@@ -256,19 +257,22 @@ export async function createGymMember(
     return created;
   }, AUTH_TRANSACTION_OPTIONS);
 
-  const invitation = input.sendInvite
-    ? await inviteMember(
-        database,
-        organizationId,
-        member.id,
-        actor,
-        input,
-        organization.name,
-        auditContext,
-      )
-    : undefined;
-
-  await invalidateTenantMembersCache(organizationId);
+  let invitation;
+  try {
+    invitation = input.sendInvite
+      ? await inviteMember(
+          database,
+          organizationId,
+          member.id,
+          actor,
+          input,
+          organization.name,
+          auditContext,
+        )
+      : undefined;
+  } finally {
+    await invalidateTenantMembersCache(organizationId);
+  }
 
   const refreshed = await memberRepository.findMember(database, organizationId, member.id);
   if (!refreshed) {

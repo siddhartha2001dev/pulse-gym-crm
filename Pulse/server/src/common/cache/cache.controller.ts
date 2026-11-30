@@ -9,7 +9,7 @@ export async function getPlatformCacheMetrics(
 ): Promise<void> {
   try {
     const [health, metrics] = await Promise.all([
-      getRedisHealth(),
+      getRedisHealth(true),
       Promise.resolve(cacheService.getMetricsSnapshot()),
     ]);
 

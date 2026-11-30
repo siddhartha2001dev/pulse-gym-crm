@@ -1,12 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { loadRedisConfig, type RedisConfig } from "../../config/redis.config.js";
-import { getRedisClient } from "../../infrastructure/redis/redis.client.js";
-import { CACHE_DEFAULTS } from "./cache.constants.js";
+import {
+  getRedisClient,
+  registerRedisReadyListener,
+} from "../../infrastructure/redis/redis.client.js";
+import { CACHE_DEFAULTS, CACHE_TTLS } from "./cache.constants.js";
+import { CacheMetricsTracker } from "./cache.metrics.js";
+import { NamespaceGenerationManager } from "./cache.namespace.js";
 import type {
   CacheLoadOptions,
   CacheMetricsSnapshot,
   CacheNamespaceLoadOptions,
+  CircuitBreakerState,
   RedisCommandClient,
 } from "./cache.types.js";
 
@@ -19,6 +25,14 @@ end
 `;
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/;
+
+interface PendingInvalidationEntry {
+  namespaceKey: string;
+  namespaceTtlSeconds: number;
+  queuedAt: string;
+  attempts: number;
+  lastError: string;
+}
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -60,48 +74,78 @@ function safeJsonParse<T>(
 export interface CacheServiceDependencies {
   getClient: () => RedisCommandClient | null;
   getConfig: () => RedisConfig;
+  circuitFailureThreshold?: number;
+  circuitOpenMs?: number;
 }
 
 export class CacheService {
   private readonly getClient: () => RedisCommandClient | null;
   private readonly getConfig: () => RedisConfig;
+  private readonly circuitFailureThreshold: number;
+  private readonly circuitOpenMs: number;
+  private readonly metrics = new CacheMetricsTracker();
+  private readonly namespaces: NamespaceGenerationManager;
   private readonly inFlight = new Map<string, Promise<unknown>>();
-  private readonly latencySamples: number[] = [];
+  private readonly pendingInvalidations = new Map<string, PendingInvalidationEntry>();
 
-  private hits = 0;
-  private misses = 0;
-  private errors = 0;
-  private fallbacks = 0;
-  private invalidationFailures = 0;
-  private lockAcquisitions = 0;
-  private lockTimeouts = 0;
-  private coalescedRequests = 0;
-  private payloadSkips = 0;
-  private lastErrorAt: string | null = null;
-  private lastErrorMessage: string | null = null;
+  private circuitState: CircuitBreakerState = "CLOSED";
+  private consecutiveFailures = 0;
+  private openUntilMs: number | null = null;
+  private lastLoggedErrorKey = "";
+  private lastLoggedErrorAt = 0;
+  private reconciling = false;
 
   constructor(deps: CacheServiceDependencies) {
     this.getClient = deps.getClient;
     this.getConfig = deps.getConfig;
+    this.circuitFailureThreshold =
+      deps.circuitFailureThreshold ?? CACHE_DEFAULTS.CIRCUIT_FAILURE_THRESHOLD;
+    this.circuitOpenMs = deps.circuitOpenMs ?? CACHE_DEFAULTS.CIRCUIT_OPEN_MS;
+    this.namespaces = new NamespaceGenerationManager(
+      (operation, fn) => this.runRedisCommand(operation, fn),
+      this.metrics,
+    );
   }
 
-  private recordLatency(durationMs: number): void {
-    this.latencySamples.push(durationMs);
-    if (this.latencySamples.length > CACHE_DEFAULTS.LATENCY_SAMPLE_WINDOW) {
-      this.latencySamples.shift();
+  private logRateLimitedError(operation: string, message: string): void {
+    const now = Date.now();
+    const errorKey = `${operation}:${message}`;
+    if (errorKey === this.lastLoggedErrorKey && now - this.lastLoggedErrorAt < 10_000) {
+      return;
     }
-  }
-
-  private recordError(operation: string, error: unknown): void {
-    const message = error instanceof Error ? error.message : String(error);
-    this.errors += 1;
-    this.lastErrorAt = new Date().toISOString();
-    this.lastErrorMessage = `${operation}: ${message}`;
+    this.lastLoggedErrorKey = errorKey;
+    this.lastLoggedErrorAt = now;
     console.warn("CACHE_OPERATION_ERROR", {
-      timestamp: this.lastErrorAt,
+      timestamp: new Date(now).toISOString(),
       operation,
       message,
     });
+  }
+
+  private evaluateCircuitState(): CircuitBreakerState {
+    if (this.circuitState === "OPEN" && this.openUntilMs !== null) {
+      if (Date.now() >= this.openUntilMs) {
+        this.circuitState = "HALF_OPEN";
+      }
+    }
+    return this.circuitState;
+  }
+
+  private recordCircuitSuccess(): void {
+    this.consecutiveFailures = 0;
+    this.circuitState = "CLOSED";
+    this.openUntilMs = null;
+  }
+
+  private recordCircuitFailure(): void {
+    this.consecutiveFailures += 1;
+    if (
+      this.circuitState === "HALF_OPEN" ||
+      this.consecutiveFailures >= this.circuitFailureThreshold
+    ) {
+      this.circuitState = "OPEN";
+      this.openUntilMs = Date.now() + this.circuitOpenMs;
+    }
   }
 
   private async runRedisCommand<T>(
@@ -111,6 +155,10 @@ export class CacheService {
     const client = this.getClient();
     const config = this.getConfig();
     if (!config.enabled || !client?.isReady) {
+      return { ok: false };
+    }
+
+    if (this.evaluateCircuitState() === "OPEN") {
       return { ok: false };
     }
 
@@ -127,10 +175,14 @@ export class CacheService {
           );
         }),
       ]);
-      this.recordLatency(performance.now() - start);
+      this.metrics.recordLatency(performance.now() - start);
+      this.recordCircuitSuccess();
       return { ok: true, value };
     } catch (error) {
-      this.recordError(operation, error);
+      const message = error instanceof Error ? error.message : String(error);
+      this.metrics.recordError(operation, message);
+      this.recordCircuitFailure();
+      this.logRateLimitedError(operation, message);
       return { ok: false };
     } finally {
       if (timer) {
@@ -139,18 +191,25 @@ export class CacheService {
     }
   }
 
-  private async readNamespaceVersion(namespaceKey: string): Promise<number | null> {
-    const result = await this.runRedisCommand("get_namespace_version", (client) =>
-      client.get(namespaceKey),
-    );
-    if (!result.ok) {
-      return null;
+  private queuePendingInvalidation(
+    namespaceKey: string,
+    namespaceTtlSeconds: number,
+    lastError: string,
+  ): void {
+    const existing = this.pendingInvalidations.get(namespaceKey);
+    if (!existing && this.pendingInvalidations.size >= CACHE_DEFAULTS.MAX_PENDING_INVALIDATIONS) {
+      const oldestKey = this.pendingInvalidations.keys().next().value;
+      if (oldestKey) {
+        this.pendingInvalidations.delete(oldestKey);
+      }
     }
-    if (!result.value) {
-      return 1;
-    }
-    const parsed = Number.parseInt(result.value, 10);
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+    this.pendingInvalidations.set(namespaceKey, {
+      namespaceKey,
+      namespaceTtlSeconds,
+      queuedAt: existing?.queuedAt ?? new Date().toISOString(),
+      attempts: (existing?.attempts ?? 0) + 1,
+      lastError,
+    });
   }
 
   private async writeCacheValue<T>(
@@ -169,11 +228,12 @@ export class CacheService {
     }
 
     if (Buffer.byteLength(serialized, "utf8") > maxPayloadBytes) {
-      this.payloadSkips += 1;
+      this.metrics.payloadSkips += 1;
       return;
     }
 
     if (beforeWrite && !(await beforeWrite())) {
+      this.metrics.staleFillDiscards += 1;
       return;
     }
 
@@ -202,7 +262,7 @@ export class CacheService {
     );
 
     if (lockAttempt.ok && lockAttempt.value === "OK") {
-      this.lockAcquisitions += 1;
+      this.metrics.lockAcquisitions += 1;
       try {
         const freshValue = await options.loader();
         await this.writeCacheValue(
@@ -222,6 +282,7 @@ export class CacheService {
     }
 
     if (lockAttempt.ok && lockAttempt.value === null) {
+      this.metrics.lockContention += 1;
       const deadline = Date.now() + lockWaitMs;
       while (Date.now() < deadline) {
         await delay(CACHE_DEFAULTS.LOCK_POLL_INTERVAL_MS);
@@ -231,14 +292,14 @@ export class CacheService {
         if (pollResult.ok && pollResult.value !== null) {
           const parsed = safeJsonParse(pollResult.value, options.dateFields, options.validate);
           if (parsed.ok) {
-            this.coalescedRequests += 1;
+            this.metrics.coalescedRequests += 1;
             return parsed.value;
           }
         }
       }
-      this.lockTimeouts += 1;
+      this.metrics.lockTimeouts += 1;
     } else if (!lockAttempt.ok) {
-      this.fallbacks += 1;
+      this.metrics.fallbacks += 1;
     }
 
     const fallbackValue = await options.loader();
@@ -264,32 +325,33 @@ export class CacheService {
       return options.loader();
     }
 
-    if (!client?.isReady) {
-      this.fallbacks += 1;
+    if (!client?.isReady || this.evaluateCircuitState() === "OPEN") {
+      this.metrics.bypasses += 1;
+      this.metrics.fallbacks += 1;
       return options.loader();
     }
 
     const readResult = await this.runRedisCommand("get", (redis) => redis.get(options.key));
     if (!readResult.ok) {
-      this.fallbacks += 1;
+      this.metrics.fallbacks += 1;
       return options.loader();
     }
 
     if (readResult.value !== null) {
       const parsed = safeJsonParse(readResult.value, options.dateFields, options.validate);
       if (parsed.ok) {
-        this.hits += 1;
+        this.metrics.hits += 1;
         return parsed.value;
       }
-      this.errors += 1;
+      this.metrics.errors += 1;
       await this.runRedisCommand("del_corrupt", (redis) => redis.del(options.key));
     }
 
-    this.misses += 1;
+    this.metrics.misses += 1;
 
     const existingInFlight = this.inFlight.get(options.key) as Promise<T> | undefined;
     if (existingInFlight) {
-      this.coalescedRequests += 1;
+      this.metrics.coalescedRequests += 1;
       return existingInFlight;
     }
 
@@ -303,23 +365,47 @@ export class CacheService {
   async getOrLoadVersioned<T>(options: CacheNamespaceLoadOptions<T>): Promise<T> {
     const config = this.getConfig();
     const client = this.getClient();
+    const namespaceTtlSeconds =
+      options.namespaceTtlSeconds ?? CACHE_TTLS.NAMESPACE_METADATA_SECONDS;
 
     if (!config.enabled) {
       return options.loader();
     }
 
-    if (!client?.isReady) {
-      this.fallbacks += 1;
+    if (!client?.isReady || this.evaluateCircuitState() === "OPEN") {
+      this.metrics.bypasses += 1;
+      this.metrics.fallbacks += 1;
       return options.loader();
     }
 
-    const version = await this.readNamespaceVersion(options.namespaceKey);
-    if (version === null) {
-      this.fallbacks += 1;
+    // Reconcile pending invalidation for this namespace before trusting Redis reads.
+    const pending = this.pendingInvalidations.get(options.namespaceKey);
+    if (pending) {
+      this.metrics.pendingInvalidationRetries += 1;
+      const reconciled = await this.namespaces.rotateGeneration(
+        options.namespaceKey,
+        pending.namespaceTtlSeconds,
+      );
+      if (!reconciled.ok) {
+        this.metrics.bypasses += 1;
+        this.metrics.fallbacks += 1;
+        return options.loader();
+      }
+      this.pendingInvalidations.delete(options.namespaceKey);
+      this.metrics.invalidationSuccesses += 1;
+    }
+
+    const generation = await this.namespaces.resolveOrInitializeGeneration(
+      options.namespaceKey,
+      namespaceTtlSeconds,
+    );
+    if (!generation) {
+      this.metrics.bypasses += 1;
+      this.metrics.fallbacks += 1;
       return options.loader();
     }
 
-    const key = options.buildKey(version);
+    const key = options.buildKey(generation);
     return this.getOrLoad(
       {
         key,
@@ -333,13 +419,19 @@ export class CacheService {
         loader: options.loader,
       },
       async () => {
-        const currentVersion = await this.readNamespaceVersion(options.namespaceKey);
-        return currentVersion === version;
+        if (this.pendingInvalidations.has(options.namespaceKey)) {
+          return false;
+        }
+        const current = await this.namespaces.readGeneration(options.namespaceKey);
+        return current.ok && current.generation === generation;
       },
     );
   }
 
-  async invalidateNamespaces(namespaceKeys: readonly string[]): Promise<void> {
+  async invalidateNamespaces(
+    namespaceKeys: readonly string[],
+    namespaceTtlSeconds: number = CACHE_TTLS.NAMESPACE_METADATA_SECONDS,
+  ): Promise<void> {
     const config = this.getConfig();
     if (!config.enabled || namespaceKeys.length === 0) {
       return;
@@ -348,14 +440,74 @@ export class CacheService {
     const uniqueKeys = Array.from(new Set(namespaceKeys));
     await Promise.all(
       uniqueKeys.map(async (namespaceKey) => {
-        const result = await this.runRedisCommand("incr_namespace", (client) =>
-          client.incr(namespaceKey),
-        );
-        if (!result.ok) {
-          this.invalidationFailures += 1;
+        this.metrics.invalidationAttempts += 1;
+        let rotated = await this.namespaces.rotateGeneration(namespaceKey, namespaceTtlSeconds);
+
+        if (!rotated.ok && this.evaluateCircuitState() !== "OPEN") {
+          for (let retry = 0; retry < CACHE_DEFAULTS.INVALIDATION_RETRY_ATTEMPTS; retry += 1) {
+            await delay(CACHE_DEFAULTS.INVALIDATION_RETRY_DELAY_MS);
+            rotated = await this.namespaces.rotateGeneration(namespaceKey, namespaceTtlSeconds);
+            if (rotated.ok) {
+              break;
+            }
+          }
         }
+
+        if (rotated.ok) {
+          this.pendingInvalidations.delete(namespaceKey);
+          this.metrics.invalidationSuccesses += 1;
+          return;
+        }
+
+        this.metrics.invalidationFailures += 1;
+        const reason = this.metrics.lastErrorMessage ?? "Redis invalidation failed";
+        this.queuePendingInvalidation(namespaceKey, namespaceTtlSeconds, reason);
+        console.warn("CACHE_INVALIDATION_QUEUED", {
+          timestamp: new Date().toISOString(),
+          namespaceKey,
+          reason,
+        });
       }),
     );
+  }
+
+  async reconcilePendingInvalidations(): Promise<number> {
+    const config = this.getConfig();
+    const client = this.getClient();
+    if (
+      !config.enabled ||
+      !client?.isReady ||
+      this.reconciling ||
+      this.pendingInvalidations.size === 0
+    ) {
+      return 0;
+    }
+
+    this.reconciling = true;
+    let recoveredCount = 0;
+    try {
+      const entries = Array.from(this.pendingInvalidations.values());
+      for (const entry of entries) {
+        this.metrics.pendingInvalidationRetries += 1;
+        const rotated = await this.namespaces.rotateGeneration(
+          entry.namespaceKey,
+          entry.namespaceTtlSeconds,
+        );
+        if (rotated.ok) {
+          this.pendingInvalidations.delete(entry.namespaceKey);
+          this.metrics.invalidationSuccesses += 1;
+          recoveredCount += 1;
+        }
+      }
+      return recoveredCount;
+    } finally {
+      this.reconciling = false;
+    }
+  }
+
+  async onRedisRecovered(): Promise<void> {
+    this.recordCircuitSuccess();
+    await this.reconcilePendingInvalidations();
   }
 
   async deleteKeys(keys: readonly string[]): Promise<void> {
@@ -367,58 +519,27 @@ export class CacheService {
       client.del(Array.from(new Set(keys))),
     );
     if (!result.ok) {
-      this.invalidationFailures += 1;
+      this.metrics.invalidationFailures += 1;
     }
   }
 
   getMetricsSnapshot(): CacheMetricsSnapshot {
     const config = this.getConfig();
     const client = this.getClient();
-    const totalReads = this.hits + this.misses;
-    const sortedLatencies = [...this.latencySamples].sort((a, b) => a - b);
-    const sum = sortedLatencies.reduce((acc, value) => acc + value, 0);
-    const p95Index = Math.max(0, Math.ceil(sortedLatencies.length * 0.95) - 1);
-
-    return {
+    return this.metrics.snapshot({
       enabled: config.enabled,
       connected: Boolean(client?.isReady),
-      hits: this.hits,
-      misses: this.misses,
-      hitRatio: totalReads > 0 ? Number((this.hits / totalReads).toFixed(4)) : 0,
-      errors: this.errors,
-      fallbacks: this.fallbacks,
-      invalidationFailures: this.invalidationFailures,
-      lockAcquisitions: this.lockAcquisitions,
-      lockTimeouts: this.lockTimeouts,
-      coalescedRequests: this.coalescedRequests,
-      payloadSkips: this.payloadSkips,
-      lastErrorAt: this.lastErrorAt,
-      lastErrorMessage: this.lastErrorMessage,
-      commandLatencyMs: {
-        samples: sortedLatencies.length,
-        avg: sortedLatencies.length > 0 ? Number((sum / sortedLatencies.length).toFixed(2)) : 0,
-        max:
-          sortedLatencies.length > 0
-            ? Number((sortedLatencies[sortedLatencies.length - 1] ?? 0).toFixed(2))
-            : 0,
-        p95: sortedLatencies.length > 0 ? Number((sortedLatencies[p95Index] ?? 0).toFixed(2)) : 0,
-      },
-    };
+      pendingInvalidations: this.pendingInvalidations.size,
+      circuitState: this.evaluateCircuitState(),
+      consecutiveFailures: this.consecutiveFailures,
+      openUntilMs: this.openUntilMs,
+    });
   }
 
   resetMetrics(): void {
-    this.hits = 0;
-    this.misses = 0;
-    this.errors = 0;
-    this.fallbacks = 0;
-    this.invalidationFailures = 0;
-    this.lockAcquisitions = 0;
-    this.lockTimeouts = 0;
-    this.coalescedRequests = 0;
-    this.payloadSkips = 0;
-    this.lastErrorAt = null;
-    this.lastErrorMessage = null;
-    this.latencySamples.length = 0;
+    this.metrics.reset();
+    this.pendingInvalidations.clear();
+    this.recordCircuitSuccess();
   }
 }
 
@@ -429,4 +550,8 @@ export function createCacheService(deps: CacheServiceDependencies): CacheService
 export const cacheService = new CacheService({
   getClient: () => getRedisClient(),
   getConfig: () => loadRedisConfig(),
+});
+
+registerRedisReadyListener(() => {
+  void cacheService.onRedisRecovered();
 });
