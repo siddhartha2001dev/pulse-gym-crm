@@ -65,9 +65,20 @@ class InMemoryFakeRedis implements RedisCommandClient {
   }
 
   async incr(key: string): Promise<number> {
-    const current = Number.parseInt(this.readRaw(key) ?? "1", 10);
-    const next = (Number.isFinite(current) ? current : 1) + 1;
-    this.store.set(key, { value: String(next), expiresAt: null });
+    const existing = this.store.get(key);
+    const active =
+      existing && (existing.expiresAt === null || Date.now() <= existing.expiresAt)
+        ? existing
+        : undefined;
+    if (existing && !active) {
+      this.store.delete(key);
+    }
+    const current = Number.parseInt(active?.value ?? "0", 10);
+    if (Number.isNaN(current)) {
+      throw new Error("ERR value is not an integer or out of range");
+    }
+    const next = current + 1;
+    this.store.set(key, { value: String(next), expiresAt: active?.expiresAt ?? null });
     return next;
   }
 
@@ -319,15 +330,24 @@ describe("cache keys and policy invariants", () => {
     expect(hashQueryParams({ page: 1, limit: 20, status: "ACTIVE" })).toBe(
       hashQueryParams({ status: "ACTIVE", limit: 20, page: 1 }),
     );
-    expect(platformGymsListKey(1, {}, "production")).not.toBe(
-      platformGymsListKey(1, {}, "development"),
+    expect(platformGymsListKey("gen-1", {}, "PLATFORM_ADMIN", "production")).not.toBe(
+      platformGymsListKey("gen-1", {}, "PLATFORM_ADMIN", "development"),
+    );
+    expect(platformGymsListKey("gen-1", {}, "PLATFORM_ADMIN", "test")).not.toBe(
+      platformGymsListKey("gen-1", {}, "PLATFORM_READONLY", "test"),
     );
   });
 
   it("isolates tenant namespaces and rejects blank tenant IDs", () => {
     expect(tenantMembersNamespaceKey("org-a")).not.toBe(tenantMembersNamespaceKey("org-b"));
     expect(tenantTrainersNamespaceKey("org-a")).not.toBe(tenantMembersNamespaceKey("org-a"));
-    expect(() => tenantMembersListKey("   ", 1)).toThrow(/organizationId/i);
+    expect(() => tenantMembersListKey("   ", "gen-1")).toThrow(/organizationId/i);
+  });
+
+  it("matches Redis INCR semantics for missing keys in InMemoryFakeRedis", async () => {
+    const fakeRedis = new InMemoryFakeRedis();
+    expect(await fakeRedis.incr("counter:missing")).toBe(1);
+    expect(await fakeRedis.incr("counter:missing")).toBe(2);
   });
 
   it("documents non-cacheable sensitive datasets explicitly", () => {
@@ -500,7 +520,7 @@ describe("CacheService resilience, invalidation, and stampede protection", () =>
     expect(service.getMetricsSnapshot().coalescedRequests).toBe(1);
   });
 
-  it("prevents stale writes if namespace is invalidated mid-flight", async () => {
+  it("prevents stale writes if namespace is invalidated mid-flight and passes first invalidation cleanly", async () => {
     const fakeRedis = new InMemoryFakeRedis();
     const service = createCacheService({
       getClient: () => fakeRedis,
@@ -508,11 +528,18 @@ describe("CacheService resilience, invalidation, and stampede protection", () =>
     });
 
     const nsKey = platformGymsNamespaceKey("test");
+    let capturedInitialGen: string | null = null;
+    let builtKeyDuringStaleRun = "";
+
     const staleResult = await service.getOrLoadVersioned({
       namespaceKey: nsKey,
-      buildKey: (v) => platformGymsListKey(v, {}, "test"),
+      buildKey: (generation) => {
+        builtKeyDuringStaleRun = platformGymsListKey(generation, {}, "PLATFORM_ADMIN", "test");
+        return builtKeyDuringStaleRun;
+      },
       ttlSeconds: 60,
       loader: async () => {
+        capturedInitialGen = await fakeRedis.get(nsKey);
         // Mutation commits and invalidates the namespace before old DB query finishes
         await service.invalidateNamespaces([nsKey]);
         return ["stale-snapshot"];
@@ -520,19 +547,83 @@ describe("CacheService resilience, invalidation, and stampede protection", () =>
     });
 
     expect(staleResult).toEqual(["stale-snapshot"]);
-    // Old v1 cache key must not have been written, and v2 is clean
-    expect(await fakeRedis.get(platformGymsListKey(1, {}, "test"))).toBeNull();
+    expect(capturedInitialGen).toBeTruthy();
+    // Stale read must NOT populate old generation OR new generation
+    expect(await fakeRedis.get(builtKeyDuringStaleRun)).toBeNull();
+    expect(service.getMetricsSnapshot().staleFillDiscards).toBe(1);
+
+    const activeGenAfterInvalidation = await fakeRedis.get(nsKey);
+    expect(activeGenAfterInvalidation).toBeTruthy();
+    expect(activeGenAfterInvalidation).not.toBe(capturedInitialGen);
 
     const freshResult = await service.getOrLoadVersioned({
       namespaceKey: nsKey,
-      buildKey: (v) => platformGymsListKey(v, {}, "test"),
+      buildKey: (generation) => platformGymsListKey(generation, {}, "PLATFORM_ADMIN", "test"),
       ttlSeconds: 60,
       loader: async () => ["fresh-snapshot"],
     });
     expect(freshResult).toEqual(["fresh-snapshot"]);
-    expect(await fakeRedis.get(platformGymsListKey(2, {}, "test"))).toBe(
-      JSON.stringify(["fresh-snapshot"]),
-    );
+    expect(
+      await fakeRedis.get(
+        platformGymsListKey(activeGenAfterInvalidation!, {}, "PLATFORM_ADMIN", "test"),
+      ),
+    ).toBe(JSON.stringify(["fresh-snapshot"]));
+  });
+
+  it("opens circuit breaker after repeated command failures and recovers pending invalidations", async () => {
+    let failCommands = true;
+    const backing = new InMemoryFakeRedis();
+    const flakyRedis: RedisCommandClient = {
+      get isReady() {
+        return true;
+      },
+      get: async (k) => {
+        if (failCommands) throw new Error("ECONNRESET");
+        return backing.get(k);
+      },
+      set: async (k, v, o) => {
+        if (failCommands) throw new Error("ECONNRESET");
+        return backing.set(k, v, o);
+      },
+      del: async (k) => backing.del(k),
+      incr: async (k) => backing.incr(k),
+      ping: async () => "PONG",
+      eval: async (s, o) => backing.eval(s, o),
+    };
+
+    const service = createCacheService({
+      getClient: () => flakyRedis,
+      getConfig: () => ENABLED_CONFIG,
+      circuitFailureThreshold: 2,
+      circuitOpenMs: 5_000,
+    });
+
+    // Trigger 2 failures -> opens circuit breaker
+    await service.getOrLoad({ key: "cb:1", ttlSeconds: 30, loader: async () => "v1" });
+    await service.getOrLoad({ key: "cb:2", ttlSeconds: 30, loader: async () => "v2" });
+    expect(service.getMetricsSnapshot().circuitBreaker.state).toBe("OPEN");
+
+    // Subsequent read bypasses immediately while circuit is OPEN without calling Redis
+    const errorsBeforeBypass = service.getMetricsSnapshot().errors;
+    const bypassed = await service.getOrLoad({
+      key: "cb:3",
+      ttlSeconds: 30,
+      loader: async () => "bypassed",
+    });
+    expect(bypassed).toBe("bypassed");
+    expect(service.getMetricsSnapshot().errors).toBe(errorsBeforeBypass);
+    expect(service.getMetricsSnapshot().bypasses).toBeGreaterThanOrEqual(1);
+
+    // Failed invalidation queues pending entry and reconciles upon recovery
+    const nsKey = tenantMembersNamespaceKey("org-recovery", "test");
+    await service.invalidateNamespaces([nsKey]);
+    expect(service.getMetricsSnapshot().pendingInvalidations).toBe(1);
+
+    failCommands = false;
+    await service.onRedisRecovered();
+    expect(service.getMetricsSnapshot().circuitBreaker.state).toBe("CLOSED");
+    expect(service.getMetricsSnapshot().pendingInvalidations).toBe(0);
+    expect(await backing.get(nsKey)).toBeTruthy();
   });
 });
 

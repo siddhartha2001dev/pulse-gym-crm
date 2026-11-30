@@ -33,7 +33,7 @@ export function setAuthSessionState(nextSession: Session): void {
   sessionGeneration += 1;
   sessionUserId = nextSession.user.id;
   accessToken = nextSession.accessToken;
-  if (previousUserId && previousUserId !== nextSession.user.id) {
+  if (previousUserId !== nextSession.user.id) {
     queryClient.clear();
   }
 }

@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, scrypt as nodeScrypt, timingSafeEqual } from "node:crypto";
 import bcrypt from "bcryptjs";
 import { promisify } from "node:util";
+import { invalidatePlatformGymsCache } from "../../../common/cache/index.js";
 import { logSecurityEvent } from "../../../common/security/securityLogger.js";
 import { AppError, type ErrorDetails } from "../../../errors/AppError.js";
 import { Prisma, type PrismaClient } from "../../../generated/prisma/client.js";
@@ -240,7 +241,7 @@ export async function registerUser(
 
   const passwordHash = await hashPassword(input.password);
   try {
-    return await database.$transaction(async (tx) => {
+    const session = await database.$transaction(async (tx) => {
       const { user, organization } = await createUserWithGym(tx, input, passwordHash);
       const context = await requiredUserContext(tx, user.id);
 
@@ -264,6 +265,9 @@ export async function registerUser(
 
       return issueUserSession(tx, context);
     }, AUTH_TRANSACTION_OPTIONS);
+
+    await invalidatePlatformGymsCache();
+    return session;
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
       throw new AppError(

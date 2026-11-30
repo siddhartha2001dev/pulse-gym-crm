@@ -14,6 +14,10 @@ import {
   type Session,
 } from "./lib/apiClient";
 import { queryKeys } from "./lib/queryClient";
+import {
+  fetchMasterAdminContext,
+  MasterAdminApiError,
+} from "./portals/platform/api/masterAdminApi";
 import { AuditLogsPage } from "./portals/platform/pages/AuditLogsPage";
 
 type IconName =
@@ -320,6 +324,22 @@ export function App() {
     }
   }, [destination, isPublicRoute, route, session]);
   const portal = PORTALS[route.portal];
+  const isPlatformPortalActive =
+    !isPublicRoute &&
+    Boolean(session) &&
+    destination?.portal === "platform" &&
+    route.pathname !== "/403";
+  const masterAdminQuery = useQuery({
+    queryKey: queryKeys.masterAdminContext(session?.user.id),
+    queryFn: fetchMasterAdminContext,
+    enabled: isPlatformPortalActive,
+    retry: (failureCount, error) =>
+      error instanceof MasterAdminApiError && error.status === 403 ? false : failureCount < 1,
+  });
+  const isPlatformDeniedByServer =
+    isPlatformPortalActive &&
+    masterAdminQuery.error instanceof MasterAdminApiError &&
+    masterAdminQuery.error.status === 403;
   const activeRole = destination?.gym?.role;
   const isSuperAdmin = activeRole === "GYM_ADMIN" || activeRole === "OWNER";
   const navItems = navFor(route.portal, activeRole);
@@ -369,7 +389,7 @@ export function App() {
       </main>
     );
   }
-  if (!destination || route.pathname === "/403") {
+  if (!destination || route.pathname === "/403" || isPlatformDeniedByServer) {
     return (
       <main className="session-loading">
         <div>
@@ -501,7 +521,10 @@ export function App() {
             </button>
             <div className="topbar-context">
               <span className="context-dot" />{" "}
-              {destination.gym?.organizationName ?? "Platform workspace"}
+              {destination.gym?.organizationName ??
+                (masterAdminQuery.data?.displayName
+                  ? `${masterAdminQuery.data.displayName} · Master Admin`
+                  : "Platform workspace")}
               {destination.gym ? ` · ${roleLabel(activeRole)}` : ""}
               <span className="chevron">⌄</span>
             </div>

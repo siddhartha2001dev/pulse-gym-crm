@@ -217,10 +217,13 @@ export async function provisionGym(
   };
 }
 
-export async function listGyms(database: PrismaClient): Promise<GymSummary[]> {
+export async function listGyms(
+  database: PrismaClient,
+  scope = "PLATFORM_ADMIN",
+): Promise<GymSummary[]> {
   return cacheService.getOrLoadVersioned({
     namespaceKey: platformGymsNamespaceKey(),
-    buildKey: (version) => platformGymsListKey(version),
+    buildKey: (generation) => platformGymsListKey(generation, {}, scope),
     ttlSeconds: CACHE_TTLS.PLATFORM_GYMS_LIST,
     dateFields: GYM_LIST_DATE_FIELDS,
     validate: isGymSummaryList,

@@ -81,10 +81,11 @@ function trainerSummary(
 export async function listGymTrainers(
   database: PrismaClient,
   organizationId: string,
+  scope = "DEFAULT",
 ): Promise<TrainerSummary[]> {
   return cacheService.getOrLoadVersioned({
     namespaceKey: tenantTrainersNamespaceKey(organizationId),
-    buildKey: (version) => tenantTrainersListKey(organizationId, version),
+    buildKey: (generation) => tenantTrainersListKey(organizationId, generation, {}, scope),
     ttlSeconds: CACHE_TTLS.TENANT_TRAINERS_LIST,
     validate: isTrainerSummaryList,
     loader: async () => {

@@ -6,7 +6,7 @@ function getCacheEnv(environment?: string): string {
   return raw.replace(/[^a-z0-9_-]/g, "") || "development";
 }
 
-function normalizeIdentifier(label: string, value: string): string {
+function normalizeSegment(label: string, value: string): string {
   const trimmed = value.trim();
   if (!trimmed) {
     throw new Error(`Cache key requires a non-empty ${label}.`);
@@ -38,51 +38,60 @@ export function hashQueryParams(params: Record<string, unknown> = {}): string {
 
 export function platformGymsNamespaceKey(environment?: string): string {
   const env = getCacheEnv(environment);
-  return `${CACHE_PREFIX}:${env}:${CACHE_KEY_VERSION}:platform:gyms:ns`;
+  return `${CACHE_PREFIX}:${env}:${CACHE_KEY_VERSION}:platform:gyms:generation`;
 }
 
 export function platformGymsListKey(
-  version: number,
+  generation: string,
   queryParams: Record<string, unknown> = {},
+  scope = "PLATFORM_ADMIN",
   environment?: string,
 ): string {
   const env = getCacheEnv(environment);
+  const generationSegment = normalizeSegment("generation", generation);
+  const scopeSegment = normalizeSegment("scope", scope);
   const queryHash = hashQueryParams(queryParams);
-  return `${CACHE_PREFIX}:${env}:${CACHE_KEY_VERSION}:platform:gyms:v${version}:list:${queryHash}`;
+  return `${CACHE_PREFIX}:${env}:${CACHE_KEY_VERSION}:platform:gyms:g:${generationSegment}:s:${scopeSegment}:list:${queryHash}`;
 }
 
 export function tenantMembersNamespaceKey(organizationId: string, environment?: string): string {
   const env = getCacheEnv(environment);
-  const orgSegment = normalizeIdentifier("organizationId", organizationId);
-  return `${CACHE_PREFIX}:${env}:${CACHE_KEY_VERSION}:tenant:${orgSegment}:members:ns`;
+  const orgSegment = normalizeSegment("organizationId", organizationId);
+  return `${CACHE_PREFIX}:${env}:${CACHE_KEY_VERSION}:tenant:${orgSegment}:members:generation`;
 }
 
 export function tenantMembersListKey(
   organizationId: string,
-  version: number,
+  generation: string,
   queryParams: Record<string, unknown> = {},
+  scope = "DEFAULT",
   environment?: string,
 ): string {
   const env = getCacheEnv(environment);
-  const orgSegment = normalizeIdentifier("organizationId", organizationId);
+  const orgSegment = normalizeSegment("organizationId", organizationId);
+  const generationSegment = normalizeSegment("generation", generation);
+  const scopeSegment = normalizeSegment("scope", scope);
   const queryHash = hashQueryParams(queryParams);
-  return `${CACHE_PREFIX}:${env}:${CACHE_KEY_VERSION}:tenant:${orgSegment}:members:v${version}:list:${queryHash}`;
+  return `${CACHE_PREFIX}:${env}:${CACHE_KEY_VERSION}:tenant:${orgSegment}:members:g:${generationSegment}:s:${scopeSegment}:list:${queryHash}`;
 }
 
 export function tenantTrainersNamespaceKey(organizationId: string, environment?: string): string {
   const env = getCacheEnv(environment);
-  const orgSegment = normalizeIdentifier("organizationId", organizationId);
-  return `${CACHE_PREFIX}:${env}:${CACHE_KEY_VERSION}:tenant:${orgSegment}:trainers:ns`;
+  const orgSegment = normalizeSegment("organizationId", organizationId);
+  return `${CACHE_PREFIX}:${env}:${CACHE_KEY_VERSION}:tenant:${orgSegment}:trainers:generation`;
 }
 
 export function tenantTrainersListKey(
   organizationId: string,
-  version: number,
+  generation: string,
   queryParams: Record<string, unknown> = {},
+  scope = "DEFAULT",
   environment?: string,
 ): string {
   const env = getCacheEnv(environment);
-  const orgSegment = normalizeIdentifier("organizationId", organizationId);
+  const orgSegment = normalizeSegment("organizationId", organizationId);
+  const generationSegment = normalizeSegment("generation", generation);
+  const scopeSegment = normalizeSegment("scope", scope);
   const queryHash = hashQueryParams(queryParams);
-  return `${CACHE_PREFIX}:${env}:${CACHE_KEY_VERSION}:tenant:${orgSegment}:trainers:v${version}:list:${queryHash}`;
+  return `${CACHE_PREFIX}:${env}:${CACHE_KEY_VERSION}:tenant:${orgSegment}:trainers:g:${generationSegment}:s:${scopeSegment}:list:${queryHash}`;
 }

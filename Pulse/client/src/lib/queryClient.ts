@@ -17,6 +17,7 @@ export const queryClient = new QueryClient({
 });
 
 export const queryKeys = {
+  masterAdminContext: (userId?: string | null) => ["platform", userId ?? "anon", "me"] as const,
   platformGyms: (userId?: string | null) => ["platform", userId ?? "anon", "gyms"] as const,
   gymMembers: (userId: string | null | undefined, organizationId: string, role?: GymRole) =>
     ["tenant", userId ?? "anon", organizationId, role ?? "NONE", "members"] as const,

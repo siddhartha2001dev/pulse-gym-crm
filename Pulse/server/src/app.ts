@@ -1,6 +1,5 @@
 import express from "express";
 import type { HealthStatus } from "@workspira/shared";
-import { createPlatformCacheRoutes } from "./common/cache/index.js";
 import type { PrismaClient } from "./generated/prisma/client.js";
 import { getPrisma } from "./db/prisma.js";
 import { getRedisHealth } from "./infrastructure/redis/redis.health.js";
@@ -9,16 +8,16 @@ import { attachDatabase } from "./middlewares/databaseContext.js";
 import { errorHandler, notFoundHandler } from "./middlewares/errorHandler.js";
 import { parseTrustProxySetting } from "./middlewares/rateLimiter.js";
 import { requestContextMiddleware } from "./middlewares/requestContext.js";
-import { createPlatformAuditRoutes } from "./modules/Audit_module/index.js";
-import { createGymInvitationRoutes, createPlatformGymRoutes } from "./modules/Gym_module/index.js";
+import { createGymInvitationRoutes } from "./modules/Gym_module/index.js";
+import { createMasterAdminRoutes } from "./modules/MasterAdmin_module/index.js";
 import { createMemberRoutes } from "./modules/Member_module/index.js";
 import { createTrainerRoutes } from "./modules/Trainer_module/index.js";
-import { createUserRoutes } from "./modules/User_module/index.js";
 import {
+  createUserRoutes,
   requireTenantAccess,
   requireTenantPermission,
   requireUser,
-} from "./modules/User_module/policy.js";
+} from "./modules/User_module/index.js";
 
 export function createApp(database: PrismaClient | null = getPrisma() ?? null) {
   const application = express();
@@ -49,12 +48,7 @@ export function createApp(database: PrismaClient | null = getPrisma() ?? null) {
   application.use(express.json({ limit: "1mb" }));
   application.use(attachDatabase(database));
   application.use(
-    [
-      "/api/v1/auth",
-      "/api/v1/platform/gyms",
-      "/api/v1/platform/audit-logs",
-      "/api/v1/gym-invitations",
-    ],
+    ["/api/v1/auth", "/api/v1/platform", "/api/v1/gym-invitations"],
     (_request, response, next) => {
       response.setHeader("Cache-Control", "no-store");
       next();
@@ -62,9 +56,7 @@ export function createApp(database: PrismaClient | null = getPrisma() ?? null) {
   );
 
   application.use("/api/v1/auth", createUserRoutes(database));
-  application.use("/api/v1/platform/gyms", createPlatformGymRoutes(database));
-  application.use("/api/v1/platform/audit-logs", createPlatformAuditRoutes(database));
-  application.use("/api/v1/platform/cache", createPlatformCacheRoutes(database));
+  application.use("/api/v1/platform", createMasterAdminRoutes(database));
   application.use("/api/v1/gym-invitations", createGymInvitationRoutes(database));
   application.use("/api/v1/organizations", createMemberRoutes(database));
   application.use("/api/v1/organizations", createTrainerRoutes(database));

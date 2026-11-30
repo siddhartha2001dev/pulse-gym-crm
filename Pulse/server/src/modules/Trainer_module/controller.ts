@@ -2,7 +2,7 @@ import type { NextFunction, Request, Response } from "express";
 import { getRequiredDatabase } from "../../middlewares/databaseContext.js";
 import { extractRequestAuditContext } from "../../middlewares/requestContext.js";
 import { getValidatedBody, getValidatedParams } from "../../middlewares/validateRequest.js";
-import { getAuthenticatedActor } from "../User_module/policy.js";
+import { getAuthenticatedActor, getTenantAuthContext } from "../User_module/policy.js";
 import * as trainerService from "./service.js";
 import type {
   CreateTrainerInput,
@@ -20,12 +20,17 @@ export const listTrainers = async (
   next: NextFunction,
 ): Promise<void> => {
   try {
-    // 1. Extract validated request parameters and database context
+    // 1. Extract validated request parameters, tenant role scope, and database context
     const { organizationId } = getValidatedParams<TrainerOrganizationParams>(req);
+    const tenantAuth = getTenantAuthContext(req);
     const database = getRequiredDatabase(req);
 
     // 2. Execute business operation
-    const trainers = await trainerService.listGymTrainers(database, organizationId);
+    const trainers = await trainerService.listGymTrainers(
+      database,
+      organizationId,
+      tenantAuth.effectiveRole,
+    );
 
     // 3. Return success response
     res.status(200).json({ data: trainers });
